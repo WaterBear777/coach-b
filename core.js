@@ -1,4 +1,4 @@
-﻿/* 自然健体 · 电子教练 — 核心逻辑层（纯函数，无 DOM 依赖）
+/* 自然健体 · 电子教练 — 核心逻辑层（纯函数，无 DOM 依赖）
  * 规则：纯双进阶 / 自重进阶 / 联动组 / 手动或按需减载 / 停滞检测 / e1RM / 窗口化告警
  * 在 Node 中可 require，浏览器中挂到 window.Coach
  */
@@ -16,8 +16,9 @@
   var FEEL = ['轻松', '正常', '吃力', '很吃力'];
   var KIND_LABEL = { morning: '早间', training: '训练', evening: '晚间', posing: '造型', note: '备注' };
   var GROUP_COLOR = {
-    '胸': '#2563eb', '背': '#7c3aed', '腿': '#dc2626', '肩侧': '#0891b2',
-    '肩后': '#0d9488', '臂': '#d97706', '腹': '#65a30d', '小腿': '#db2777', '其他': '#6b7280'
+    '胸': '#2563eb', '背': '#7c3aed', '腿': '#dc2626', '臀': '#be185d',
+    '肩前': '#0ea5e9', '肩侧': '#0891b2', '肩后': '#0d9488',
+    '臂': '#d97706', '腹': '#65a30d', '小腿': '#db2777', '其他': '#6b7280'
   };
 
   /* ---------- 日期 ---------- */
@@ -48,10 +49,12 @@
   function defaults() {
     return {
       version: 3,
-      profile: { name: '', sex: 'm', age: 32, startWeight: 0, targetWeight: '', kcal: '', protein: '', experience: '', goal: '增重' },
+      profile: { name: '', sex: 'm', age: 32, height: null, startWeight: 0, targetWeight: '', kcal: '', protein: '', experience: '', goal: '增重' },
       rules: { mode: 'double', deload: 'manual', deloadEveryWeeks: 4, deloadFactor: 0.75, stallSessions: 3, backoff: 1, upperInc: 2.5, lowerInc: 5 },
-      schedule: { '0': null, '1': 'Day1', '2': 'Day2', '3': 'Day3', '4': 'Day4', '5': 'Day5', '6': null },
-      posingDays: [0, 3],
+      schedule: { '0': null, '1': null, '2': null, '3': null, '4': null, '5': null, '6': null },
+      // 轮转式排期：自由日按顺序轮转，fixed 里的星期几锁定为固定课
+      rotation: { enabled: false, weekly: 4, free: [], fixed: {} },
+      posingDays: [],
       days: [],
       exercises: [],
       targets: {
@@ -108,7 +111,50 @@
     for (var i = 0; i < cfg.days.length; i++) if (cfg.days[i].id === id) return cfg.days[i];
     return null;
   }
-  function planDay(cfg, date) { var id = cfg.schedule[String(dow(date))]; return id ? dayById(cfg, id) : null; }
+
+  /* ---------- 排期：固定星期 或 轮转式 ---------- */
+  // 轮转：自由日（free）按顺序循环，固定日（fixed，如周六）优先；
+  // 某周练满 weekly 次后当天显示休息。历史记录只用来决定「下一个是哪天课」。
+  function rotationOn(cfg) { return !!(cfg && cfg.rotation && cfg.rotation.enabled && (cfg.rotation.free || []).length); }
+
+  function weekSessionCount(db, date) {
+    var ws = weekStart(date), n = 0;
+    (db.records || []).forEach(function (r) {
+      if (r.kind === 'training' && r.date >= ws && r.date <= date) n++;
+    });
+    return n;
+  }
+
+  function nextFreeDay(cfg, db) {
+    var free = (cfg.rotation.free || []).slice();
+    if (!free.length) return null;
+    var last = null;
+    (db.records || []).forEach(function (r) {
+      var d = r.kind === 'training' && r.data && r.data.day;
+      if (d && free.indexOf(d) >= 0) last = d;
+    });
+    if (!last) return free[0];
+    return free[(free.indexOf(last) + 1) % free.length];
+  }
+
+  function plannedSessions(cfg) {
+    if (rotationOn(cfg)) return cfg.rotation.weekly || 4;
+    return Object.keys(cfg.schedule || {}).filter(function (k) { return !!cfg.schedule[k]; }).length;
+  }
+
+  function planDay(cfg, date, db) {
+    if (rotationOn(cfg)) {
+      if (!db) return null;
+      var weekly = cfg.rotation.weekly || 4;
+      if (weekSessionCount(db, date) >= weekly) return null;
+      var fixedId = (cfg.rotation.fixed || {})[String(dow(date))];
+      if (fixedId) return dayById(cfg, fixedId);
+      var id = nextFreeDay(cfg, db);
+      return id ? dayById(cfg, id) : null;
+    }
+    var wid = (cfg.schedule || {})[String(dow(date))];
+    return wid ? dayById(cfg, wid) : null;
+  }
   function planExercises(cfg, dayId) { return cfg.exercises.filter(function (e) { return e.day === dayId; }); }
 
   /* ---------- 处方 ---------- */
@@ -133,7 +179,7 @@
     var base = st.base, weight = base;
     if (ex.mode === 'untracked') {
       return { sets: sets, lo: lo, hi: hi, weight: null, base: null, deload: deload,
-        weightText: ex.unit, repsText: lo + '-' + hi, note: ex.note || '' };
+        weightText: ex.unit === '秒' ? '计时' : ex.unit, repsText: lo + '-' + hi, note: ex.note || '' };
     }
     if (deload && base != null) weight = roundTo(base * (cfg.rules.deloadFactor || 0.75), 0.5);
     if (ex.mode === 'bodyweight') {
@@ -218,6 +264,24 @@
   }
 
   /* ---------- 打卡记录 ---------- */
+  /* ---------- 撤销某一天的训练日志（改记录用） ---------- */
+  function undoDay(cfg, db, date) {
+    var states = Object.assign({}, db.states);
+    Object.keys(states).forEach(function (id) {
+      var st = states[id];
+      if (!st || !st.log || !st.log.length) return;
+      var idx = -1;
+      for (var i = st.log.length - 1; i >= 0; i--) if (st.log[i].date === date) { idx = i; break; }
+      if (idx < 0) return;
+      var rest = st.log.slice(0, idx).concat(st.log.slice(idx + 1));
+      var prev = rest.length ? rest[rest.length - 1] : null;
+      var base = st.base;
+      if (prev && prev.w != null) base = prev.w;
+      states[id] = Object.assign({}, st, { base: base, log: rest });
+    });
+    return Object.assign({}, db, { states: states });
+  }
+
   function putRecord(db, rec) {
     var rs = db.records.filter(function (r) { return !(r.date === rec.date && r.kind === rec.kind); });
     rs.push(rec);
@@ -227,6 +291,9 @@
 
   function commitTraining(cfg, db, date, dayId, items, feel, note) {
     var changes = [], db2 = db;
+    // 同一天重复提交 = 修改记录：先把当天的日志回滚，避免基线被推进两次
+    var hadToday = (db.records || []).some(function (r) { return r.kind === 'training' && r.date === date; });
+    if (hadToday) db2 = undoDay(cfg, db2, date);
     items.forEach(function (it) {
       if (!it || !it.result) return;
       // 记录里落满处方值，历史才可复算（吨位/组数/e1RM）
@@ -244,8 +311,8 @@
     return { db: db2, changes: changes };
   }
 
-  function expectedKinds(cfg, date) {
-    var d = planDay(cfg, date);
+  function expectedKinds(cfg, date, db) {
+    var d = planDay(cfg, date, db);
     var kinds = ['morning', 'evening'];
     if (d) kinds.splice(1, 0, 'training');
     var pd = (cfg.posingDays || []).map(Number);
@@ -307,7 +374,7 @@
     var weekFrom = weekStart(date);
     var trs = trainingRecords(db);
     var thisWeek = trs.filter(function (r) { return r.date >= weekFrom && r.date <= date; });
-    var plannedDays = Object.keys(cfg.schedule).filter(function (k) { return !!cfg.schedule[k]; }).length;
+    var plannedDays = plannedSessions(cfg);
 
     // 周吨位 / 部位组数（只统计有结构化 items 的记录）
     var tonnage = 0, setsByGroup = {}, totalSets = 0;
@@ -446,7 +513,7 @@
     // 训练频率
     if (st.adherence.done < st.adherence.planned && diffDays(weekStart(date), date) >= 4) {
       out.push({ level: 'info', key: 'adherence', title: '本周还差 ' + (st.adherence.planned - st.adherence.done) + ' 练',
-        text: '时间不够就走保底版：只练周一胸主项、周二背主项、周三腿主项各 3 组，绝不整周零训练。' });
+        text: '时间不够就走保底版：只做「上肢 A 的推胸 + 下拉、下肢 A 的深蹲、周六的腿举」各 3 组，绝不整周零训练。' });
     }
 
     // 训练中断
@@ -482,16 +549,17 @@
     });
     if (st.body.delta14 != null) {
       var goal = (cfg.profile && cfg.profile.goal) || '增重';
+      var tgtProtein = (cfg.targets && cfg.targets.protein) || 110;
       if (goal.indexOf('减') >= 0) {
         if (st.body.delta14 >= -0.2) out.push({ level: 'warn', title: '两周体重 ' + fmtW(st.body.delta14) + 'kg', text: '减脂期掉得太慢：先查有没有偷吃，再把步数提到 9000+，不要先砍蛋白。' });
-        else if (st.body.delta14 <= -1.2) out.push({ level: 'warn', title: '两周掉了 ' + fmtW(-st.body.delta14) + 'kg', text: '掉太快容易掉肌肉：碳水加回 50g/天，蛋白保持 160g+。' });
-        else out.push({ level: 'ok', title: '减脂节奏正常（两周 ' + fmtW(st.body.delta14) + 'kg）', text: '按每周 -0.3~-0.5kg 走，训练强度不降。' });
+        else if (st.body.delta14 <= -1.2) out.push({ level: 'warn', title: '两周掉了 ' + fmtW(-st.body.delta14) + 'kg', text: '掉太快容易掉肌肉和力气：碳水加回 50g/天，蛋白保持 ' + tgtProtein + 'g+。' });
+        else out.push({ level: 'ok', title: '减脂节奏正常（两周 ' + fmtW(st.body.delta14) + 'kg）', text: '按每两周 -0.5~-1kg 走，训练重量不降。' });
       } else if (goal.indexOf('维持') >= 0) {
         if (Math.abs(st.body.delta14) >= 0.6) out.push({ level: 'info', title: '体重在漂（两周 ' + fmtW(st.body.delta14) + 'kg）', text: '维持期先把热量校准回来：增减碳水 50g 试两周。' });
         else out.push({ level: 'ok', title: '体重稳定（两周 ' + fmtW(st.body.delta14) + 'kg）', text: '维持期重点看训练表现和腰围，不看体重小数点。' });
       } else if (st.body.delta14 <= -0.3) out.push({ level: 'warn', title: '两周体重 ' + fmtW(st.body.delta14) + 'kg', text: '增重期掉体重先查吃的：+碳水 100g/天（约 1 碗半米饭），蛋白不动。' });
       else if (st.body.delta14 >= 1.2) out.push({ level: 'info', title: '两周 +' + fmtW(st.body.delta14) + 'kg', text: '增速偏快，腰围每周一量；若腰围同步涨，先减碳水 30-40g 而不是减蛋白。' });
-      else out.push({ level: 'ok', title: '体重节奏正常（两周 ' + fmtW(st.body.delta14) + 'kg）', text: '按 ' + (cfg.profile.targetWeight || '78-80') + 'kg 的路径走，保持当前热量。' });
+      else out.push({ level: 'ok', title: '体重节奏正常（两周 ' + fmtW(st.body.delta14) + 'kg）', text: '按 ' + (cfg.profile.targetWeight || '目标体重') + 'kg 的路径走，保持当前热量。' });
     }
     var mains = cfg.exercises.filter(function (e) { return e.star && e.mode === 'load'; });
     mains.forEach(function (ex) {
@@ -529,14 +597,14 @@
 
   /* ---------- 处方文本（复制到微信） ---------- */
   function rxText(cfg, db, date) {
-    var d = planDay(cfg, date);
-    if (!d) return '今天休息日：步数 7000+，蛋白吃够，睡够 7 小时。';
+    var d = planDay(cfg, date, db);
+    if (!d) return '今天不安排训练：走够步数、蛋白吃够、睡够 7 小时。';
     var out = ['【' + date.slice(5) + ' ' + d.label + ' ' + d.name + '】'];
     planExercises(cfg, d.id).forEach(function (ex) {
       var r = rx(cfg, db, ex, date);
       out.push(ex.name.replace(/[★]/g, '') + '  ' + r.weightText + ' × ' + r.sets + '组 × ' + r.repsText);
     });
-    out.push('组间：主项 2.5 分钟 / 孤立 1 分钟；主项永不力竭。');
+    out.push('组间：复合 2-3 分钟 / 孤立 1 分钟；最后一组留 1-2 次余量（RPE≤9）。');
     return out.join('\n');
   }
 
@@ -723,8 +791,9 @@
     weekStart: weekStart, fmtMD: fmtMD, weekdayCN: weekdayCN, roundTo: roundTo, fmtW: fmtW, e1rm: e1rm,
     defaults: defaults, mergeDeep: mergeDeep, normConfig: normConfig, newDb: newDb, ensure: ensure,
     exById: exById, dayById: dayById, planDay: planDay, planExercises: planExercises,
+    rotationOn: rotationOn, nextFreeDay: nextFreeDay, plannedSessions: plannedSessions, weekSessionCount: weekSessionCount,
     isDeload: isDeload, rx: rx, unitShort: unitShort, lastLog: lastLog,
-    advance: advance, putRecord: putRecord, commitTraining: commitTraining,
+    advance: advance, putRecord: putRecord, commitTraining: commitTraining, undoDay: undoDay,
     expectedKinds: expectedKinds, doneKinds: doneKinds, recordMap: recordMap,
     bodySeries: bodySeries, movingAvg: movingAvg, weeklyAvg: weeklyAvg,
     stats: stats, alerts: alerts, tips: tips, weekReport: weekReport, rxText: rxText,
