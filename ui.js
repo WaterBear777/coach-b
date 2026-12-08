@@ -1,4 +1,4 @@
-﻿/* 自然健体 · 电子教练 — 交互层 */
+/* 自然健体 · 电子教练 — 交互层 */
 (function () {
   'use strict';
   var C = window.Coach;
@@ -14,6 +14,11 @@
     var savedCfg = null, savedDb = null;
     try { savedCfg = JSON.parse(localStorage.getItem(LS.cfg) || 'null'); } catch (e) { }
     try { savedDb = JSON.parse(localStorage.getItem(LS.db) || 'null'); } catch (e) { }
+    // 换人/换计划：种子版本号变了就按新档案重建（旧记录一并丢弃，避免串档）
+    var seedVer = (seed.config && seed.config.version) || 3;
+    if (savedCfg && savedCfg.version !== seedVer && (seed.config && seed.config.resetOnVersion)) {
+      savedCfg = null; savedDb = null; S.resetNotice = true;
+    }
     S.cfg = C.normConfig(savedCfg || seed.config);
     if (!S.cfg.exercises || !S.cfg.exercises.length) S.cfg = C.normConfig(seed.config);
     if (!S.cfg.questions || !S.cfg.questions.morning || !S.cfg.questions.morning.length) {
@@ -109,7 +114,8 @@
       var merged = C.mergeDb(S.db, { states: remote.states, records: remote.records, meta: remote.meta }, true);
       S.skipPush = true;
       S.db = merged;
-      if (remote.config) S.cfg = C.normConfig(remote.config);
+      // 云端配置版本比本机新才覆盖，避免把旧计划的配置拉回来
+      if (remote.config && (remote.config.version || 0) >= (S.cfg.version || 0)) S.cfg = C.normConfig(remote.config);
       S.cfg.exercises.forEach(function (e) {
         if (!e.def) e.def = { lo: e.lo, hi: e.hi, inc: e.inc, sets: e.sets, base: e.w, unit: e.unit, mode: e.mode, group: e.group };
       });
@@ -273,10 +279,10 @@
 
   function pageHome() {
     var date = C.today();
-    var day = C.planDay(S.cfg, date);
+    var day = C.planDay(S.cfg, date, S.db);
     var exs = day ? C.planExercises(S.cfg, day.id) : [];
     var done = C.doneKinds(S.db, date);
-    var expected = C.expectedKinds(S.cfg, date);
+    var expected = C.expectedKinds(S.cfg, date, S.db);
     var pending = expected.filter(function (k) { return !done[k]; });
     var st = C.stats(S.cfg, S.db, date);
     var deload = C.isDeload(S.db, date);
@@ -284,18 +290,27 @@
     var todayRecs = S.db.records.filter(function (r) { return r.date === date; });
     var morning = todayRecs.filter(function (r) { return r.kind === 'morning'; })[0];
     var note = todayRecs.filter(function (r) { return r.kind === 'note'; })[0];
-    var planned = Object.keys(S.cfg.schedule).filter(function (k) { return !!S.cfg.schedule[k]; }).length;
+    var planned = C.plannedSessions(S.cfg);
+    var rot = C.rotationOn(S.cfg);
     var html = '';
 
     html += '<div class="day-hero">' +
       '<div class="k">' + date + ' · 周' + C.weekdayCN(date) + (deload ? ' · 减载周' : '') + '</div>' +
-      '<div class="t">' + (day ? day.label + ' · ' + day.name : '休息日') + '</div>' +
-      '<div class="d">' + (day ? exs.length + ' 个动作 · 主项 ' + exs.filter(function (e) { return e.star; }).length + ' 个' : '步数 7000+ · 蛋白吃够 · 睡够 7 小时') + '</div>' +
+      '<div class="t">' + (day ? (rot ? '下一个训练 · ' : '') + day.label + ' · ' + day.name : (rot ? '本周已练满' : '休息日')) + '</div>' +
+      '<div class="d">' + (day ? exs.length + ' 个动作 · 本周第 ' + (st.week.sessions + 1) + '/' + planned + ' 次' : '步数 ' + (S.cfg.targets.steps || 8000) + '+ · 蛋白吃够 · 睡够 ' + (S.cfg.targets.sleep || 7) + ' 小时') + '</div>' +
       '<div class="stat">' +
         '<div><b>' + st.week.sessions + '/' + planned + '</b> 本周训练</div>' +
         '<div><b>' + C.fmtW(st.body.maLatest ? st.body.maLatest.v : '—') + '</b> kg 7日均</div>' +
         '<div><b>' + streak() + '</b> 天连续</div>' +
       '</div></div>';
+
+    if (rot) {
+      var rotTxt = (S.cfg.rotation.free || []).map(function (id) { var d = C.dayById(S.cfg, id); return d ? d.label : id; }).join(' → ');
+      var fixedId = (S.cfg.rotation.fixed || {})['6'];
+      var fd = fixedId ? C.dayById(S.cfg, fixedId) : null;
+      html += '<div class="card tight"><div class="tiny muted">轮转：' + rotTxt + (fd ? ' → 周六 ' + fd.label : '') +
+        '　|　今天不练就跳过，下次打开还是这一课。</div></div>';
+    }
 
     // 打卡状态
     html += '<div class="card"><div class="card-h"><div><div class="card-t">今日打卡</div><div class="card-sub">' +
@@ -310,6 +325,8 @@
         (m.weight != null ? '<span>体重 ' + C.fmtW(m.weight) + 'kg</span>' : '') +
         (m.sleep != null ? '<span>睡眠 ' + C.fmtW(m.sleep) + 'h</span>' : '') +
         (m.waist != null ? '<span>腰围 ' + C.fmtW(m.waist) + 'cm</span>' : '') +
+        (m.hip != null ? '<span>臀围 ' + C.fmtW(m.hip) + 'cm</span>' : '') +
+        (m.waist != null && m.hip ? '<span>腰臀比 ' + (m.waist / m.hip).toFixed(2) + '</span>' : '') +
         (m.sleep != null && m.sleep < 6 ? '<span class="badge warn">睡眠不足：主项各减 1 组</span>' : '') +
         '</div>';
     }
@@ -318,7 +335,7 @@
 
     // 处方
     if (day) {
-      html += '<div class="card"><div class="card-h"><div><div class="card-t">今日处方</div><div class="card-sub">' +
+      html += '<div class="card"><div class="card-h"><div><div class="card-t">本次处方</div><div class="card-sub">' +
         (deload ? '减载：组数减半、重量 ×' + S.cfg.rules.deloadFactor : '纯双进阶 · 最后一组到上限就加重') + '</div></div>' +
         '<button class="btn sm ghost" data-act="copy-rx">复制</button></div>';
       exs.forEach(function (ex) {
@@ -330,16 +347,18 @@
         html += '<div class="ex-row"><div class="col"><div class="ex-name">' + star(ex) + esc(nameOf(ex)) + '</div>' +
           '<div class="ex-meta">' + r.sets + ' 组 · 上次 ' + lastTxt + (logged ? ' · <b>今日 ' + fmtResult(logged.result) + '</b>' : '') + '</div></div>' +
           '<div class="col" style="align-items:flex-end"><div class="ex-rx">' + r.weightText + '</div>' +
-          '<div class="ex-meta">' + r.repsText + ' 次 · ' + esc(ex.rest || '') + '</div></div></div>';
+          '<div class="ex-meta">' + r.repsText + (ex.unit === '秒' ? ' 秒 · ' : ' 次 · ') + esc(ex.rest || '') + '</div></div></div>';
       });
       html += '<div class="hr"></div><div class="wrap"><button class="btn sm ghost" data-act="timer" data-sec="150">⏱ 主项 2:30</button>' +
         '<button class="btn sm ghost" data-act="timer" data-sec="75">⏱ 孤立 1:15</button>' +
         '<button class="btn sm ghost" data-act="note">加备注</button></div></div>';
     } else {
-      html += '<div class="card"><div class="card-t">休息日</div><div class="small muted" style="margin-top:6px">' +
-        '· 步数 ' + (S.cfg.targets.steps || 7000) + '+，蛋白质 ' + (S.cfg.targets.protein || 150) + 'g<br>' +
-        '· ' + ((S.cfg.posingDays || []).map(Number).indexOf(C.dow(date)) >= 0 ? '今天造型练习 10 分钟起（打卡页作答）' : '23:00 前睡觉') + '<br>' +
-        '· 明天训练前 11:00 加餐（面包+香蕉）</div></div>';
+      var nxt = C.rotationOn(S.cfg) ? C.nextFreeDay(S.cfg, S.db) : null;
+      var nxtDay = nxt ? C.dayById(S.cfg, nxt) : null;
+      html += '<div class="card"><div class="card-t">' + (rot ? '本周已练满，休息' : '休息日') + '</div><div class="small muted" style="margin-top:6px">' +
+        '· 步数 ' + (S.cfg.targets.steps || 8000) + '+，蛋白质 ' + (S.cfg.targets.protein || 110) + 'g<br>' +
+        (nxtDay ? '· 下次训练：' + nxtDay.label + ' · ' + esc(nxtDay.name) + '<br>' : '') +
+        '· 23:00 前睡觉，别用加练补缺口</div></div>';
     }
 
     if (alerts.length) {
@@ -358,7 +377,7 @@
   function initDraft(date) {
     var last = lastWeight();
     S.draft = { date: date, morning: { weight: last }, evening: {}, posing: {}, training: { items: {}, feel: null }, editing: {} };
-    var day = C.planDay(S.cfg, date);
+    var day = C.planDay(S.cfg, date, S.db);
     if (day) C.planExercises(S.cfg, day.id).forEach(function (ex) {
       var r = C.rx(S.cfg, S.db, ex, date);
       S.draft.training.items[ex.id] = { result: null, w: r.weight, reps: null };
@@ -394,7 +413,7 @@
     var val = d[q.id];
     if (q.kind === 'number') {
       return '<div style="margin-top:10px"><label class="field"><span>' + esc(q.title) + (q.unit ? '（' + esc(q.unit) + '）' : '') + '</span>' +
-        '<input type="number" inputmode="decimal" step="0.1" data-act="num" data-kind="' + kind + '" data-qid="' + q.id + '" value="' + (val != null ? val : '') + '" placeholder="' + (q.unit === 'kg' ? '如 73.5' : '可选') + '"></label></div>';
+        '<input type="number" inputmode="decimal" step="0.1" data-act="num" data-kind="' + kind + '" data-qid="' + q.id + '" value="' + (val != null ? val : '') + '" placeholder="' + (q.unit === 'kg' ? '如 ' + (S.cfg.profile.startWeight || '') : '可选') + '"></label></div>';
     }
     return '<div style="margin-top:10px"><div class="small muted" style="margin-bottom:6px">' + esc(q.title) + '</div><div class="chips c2" data-chipgroup="' + kind + ':' + q.id + '">' +
       (q.options || []).map(function (o) {
@@ -404,21 +423,24 @@
 
   function pageCheckin() {
     var date = C.today(), d = ensureDraft();
-    var expected = C.expectedKinds(S.cfg, date);
+    var expected = C.expectedKinds(S.cfg, date, S.db);
     var done = C.doneKinds(S.db, date);
-    var day = C.planDay(S.cfg, date);
-    var html = '<h1>打卡</h1><div class="sub">' + date + ' 周' + C.weekdayCN(date) + (day ? ' · ' + day.label + ' ' + day.name : ' · 休息日') + '</div>';
+    var day = C.planDay(S.cfg, date, S.db);
+    var html = '<h1>打卡</h1><div class="sub">' + date + ' 周' + C.weekdayCN(date) + (day ? ' · ' + day.label + ' ' + day.name : ' · 休息日') +
+      (C.rotationOn(S.cfg) && day ? '　·　今天不练就留空' : '') + '</div>';
 
     expected.forEach(function (kind) {
       var rec = S.db.records.filter(function (r) { return r.date === date && r.kind === kind; })[0];
       var editing = d.editing[kind] || !rec;
+      // 改旧记录时按记录当天的那一课渲染，避免轮转跳到下一课之后串档
+      var fday = (kind === 'training' && rec && rec.data && rec.data.day) ? (C.dayById(S.cfg, rec.data.day) || day) : day;
       html += '<div class="card"><div class="card-h"><div class="card-t">' + C.KIND_LABEL[kind] + '</div>' +
         (rec && !editing ? '<span class="badge ok">已打卡</span>' : '<span class="badge line">待填</span>') + '</div>';
       if (rec && !editing) {
         html += '<div class="small muted">' + summaryOf(rec) + '</div><div class="spacer"></div>' +
           '<button class="btn sm ghost" data-act="edit-kind" data-kind="' + kind + '">修改</button>';
       } else {
-        html += formOf(kind, date, day);
+        html += formOf(kind, date, fday);
       }
       html += '</div>';
     });
@@ -429,7 +451,7 @@
 
   function summaryOf(r) {
     var d = r.data || {};
-    if (r.kind === 'morning') return [d.weight != null ? '体重 ' + C.fmtW(d.weight) + 'kg' : '', d.sleep != null ? '睡眠 ' + (d.sleepText || d.sleep + 'h') : '', d.protein || '', d.waist != null ? '腰围 ' + d.waist + 'cm' : ''].filter(Boolean).join(' · ');
+    if (r.kind === 'morning') return [d.weight != null ? '体重 ' + C.fmtW(d.weight) + 'kg' : '', d.sleep != null ? '睡眠 ' + (d.sleepText || d.sleep + 'h') : '', d.protein || '', d.waist != null ? '腰围 ' + d.waist + 'cm' : '', d.hip != null ? '臀围 ' + d.hip + 'cm' : ''].filter(Boolean).join(' · ');
     if (r.kind === 'evening') return [d.protein_e, d.creatine, d.stepsText || (d.steps != null ? d.steps + ' 步' : '')].filter(Boolean).join(' · ');
     if (r.kind === 'posing') return '造型 ' + (d.minutes || 0) + ' 分钟';
     if (r.kind === 'training') {
@@ -487,10 +509,9 @@
   }
 
   function trCount() {
-    var d = S.draft, n = 0, total = 0;
-    var day = C.planDay(S.cfg, C.today());
-    if (!day) return;
-    C.planExercises(S.cfg, day.id).forEach(function (ex) { total++; if (d.training.items[ex.id] && d.training.items[ex.id].result) n++; });
+    var groups = document.querySelectorAll('[data-chipgroup^="training:"]');
+    var total = groups.length, n = 0;
+    Array.prototype.forEach.call(groups, function (g) { if (g.querySelector('.chip.on')) n++; });
     var e = el('trCount'); if (e) e.textContent = n + '/' + total;
   }
 
@@ -499,10 +520,10 @@
     try {
       if (kind === 'morning') {
         var m = d.morning;
-        if (m.weight == null && !m.sleep && !m.protein && (m.waist == null)) return toast('至少填一项');
+        if (m.weight == null && !m.sleep && !m.protein && (m.waist == null) && (m.hip == null)) return toast('至少填一项');
         S.db = C.putRecord(S.db, { date: date, kind: 'morning', data: {
           weight: num(m.weight), sleep: mapSleep(m.sleep), sleepText: m.sleep || null,
-          protein: m.protein || null, waist: num(m.waist)
+          protein: m.protein || null, waist: num(m.waist), hip: num(m.hip)
         } });
         delete d.editing.morning;
       } else if (kind === 'evening') {
@@ -520,7 +541,10 @@
         S.db = C.putRecord(S.db, { date: date, kind: 'posing', data: { minutes: mm ? parseInt(mm[1], 10) : 10, text: p.posing } });
         delete d.editing.posing;
       } else if (kind === 'training') {
-        var day = C.planDay(S.cfg, date); if (!day) return;
+        // 有当天记录就沿用记录里的那一课（改记录时不要串到下一天的课）
+        var prevTr = S.db.records.filter(function (r) { return r.date === date && r.kind === 'training'; })[0];
+        var day = (prevTr && prevTr.data && prevTr.data.day) ? C.dayById(S.cfg, prevTr.data.day) : C.planDay(S.cfg, date, S.db);
+        if (!day) return;
         var items = [];
         C.planExercises(S.cfg, day.id).forEach(function (ex) {
           var it = d.training.items[ex.id];
@@ -695,7 +719,8 @@
     html += '<details class="block" open><summary>个人档案</summary><div class="body">' +
       '<div class="field-row"><label class="field"><span>称呼</span><input data-path="profile.name" value="' + esc(p.name || '') + '"></label>' +
       '<label class="field"><span>年龄</span><input type="number" data-path="profile.age" value="' + (p.age || '') + '"></label></div>' +
-      '<div class="field-row" style="margin-top:8px"><label class="field"><span>起始体重 kg</span><input type="number" step="0.1" data-path="profile.startWeight" value="' + (p.startWeight || '') + '"></label>' +
+      '<div class="field-row three" style="margin-top:8px"><label class="field"><span>身高 cm</span><input type="number" data-path="profile.height" value="' + (p.height || '') + '"></label>' +
+      '<label class="field"><span>起始体重 kg</span><input type="number" step="0.1" data-path="profile.startWeight" value="' + (p.startWeight || '') + '"></label>' +
       '<label class="field"><span>目标体重</span><input data-path="profile.targetWeight" value="' + esc(p.targetWeight || '') + '"></label></div>' +
       '<div class="field-row" style="margin-top:8px"><label class="field"><span>当前目标（影响教练建议判据）</span><select data-path="profile.goal">' +
       ['增重', '减脂', '维持'].map(function (g) { return '<option' + (g === (p.goal || '增重') ? ' selected' : '') + '>' + g + '</option>'; }).join('') +
@@ -705,19 +730,45 @@
       '<div class="tiny muted" style="margin-top:8px">这些数字只用于显示与提醒文案，不参与加重计算。</div></div></details>';
 
     // 日程
-    html += '<details class="block"><summary>训练日程</summary><div class="body">';
-    ['1', '2', '3', '4', '5', '6', '0'].forEach(function (k) {
-      var names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-      html += '<div class="row" style="margin-top:6px"><span class="small" style="width:52px">' + names[Number(k)] + '</span>' +
-        '<select data-path="schedule.' + k + '" style="flex:1">' +
-        '<option value=""' + (!S.cfg.schedule[k] ? ' selected' : '') + '>休息</option>' +
-        S.cfg.days.map(function (d) { return '<option value="' + d.id + '"' + (S.cfg.schedule[k] === d.id ? ' selected' : '') + '>' + d.label + ' · ' + esc(d.name) + '</option>'; }).join('') +
-        '</select></div>';
-    });
-    html += '<div class="spacer"></div><div class="small muted">造型日：</div><div class="chips auto" style="margin-top:4px">' +
-      [1, 2, 3, 4, 5, 6, 0].map(function (n) {
-        return '<button class="chip sm ' + ((S.cfg.posingDays || []).indexOf(n) >= 0 ? 'on' : '') + '" data-act="toggle-posing" data-n="' + n + '">周' + '一二三四五六日'[n - 1 < 0 ? 6 : n - 1] + '</button>';
-      }).join('') + '</div></div></details>';
+    var rot = S.cfg.rotation || {};
+    var rotOn = C.rotationOn(S.cfg);
+    var dayOpts = function (cur) {
+      return S.cfg.days.map(function (d) {
+        return '<option value="' + d.id + '"' + (d.id === cur ? ' selected' : '') + '>' + d.label + ' · ' + esc(d.name) + '</option>';
+      }).join('');
+    };
+    html += '<details class="block"><summary>训练日程（轮转）</summary><div class="body">' +
+      '<label class="switch small"><input type="checkbox" data-path="rotation.enabled"' + (rotOn ? ' checked' : '') + '>按轮转排课（只有周六固定时用这个）</label>' +
+      '<div class="tiny muted" style="margin-top:6px">自由日按顺序循环：练完这一课，下一次自动跳到下一课；一周练满 ' + (rot.weekly || 4) + ' 次后显示休息。</div>';
+    if (rotOn) {
+      var free = rot.free || [];
+      html += '<div class="spacer"></div>';
+      for (var fi = 0; fi < 3; fi++) {
+        html += '<div class="row" style="margin-top:6px"><span class="small" style="width:64px">第 ' + (fi + 1) + ' 次</span>' +
+          '<select data-path="rotation.free.' + fi + '" style="flex:1"><option value=""' + (!free[fi] ? ' selected' : '') + '>—</option>' +
+          dayOpts(free[fi]) + '</select></div>';
+      }
+      var fixedSel = (rot.fixed || {})['6'] || '';
+      html += '<div class="row" style="margin-top:6px"><span class="small" style="width:64px">周六固定</span>' +
+        '<select data-path="rotation.fixed.6" style="flex:1"><option value=""' + (!fixedSel ? ' selected' : '') + '>不固定</option>' +
+        dayOpts(fixedSel) + '</select></div>' +
+        '<div class="row" style="margin-top:6px"><span class="small" style="width:64px">每周目标</span>' +
+        '<input type="number" data-path="rotation.weekly" value="' + (rot.weekly || 4) + '" style="flex:1"></div>';
+    } else {
+      ['1', '2', '3', '4', '5', '6', '0'].forEach(function (k) {
+        var names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+        html += '<div class="row" style="margin-top:6px"><span class="small" style="width:52px">' + names[Number(k)] + '</span>' +
+          '<select data-path="schedule.' + k + '" style="flex:1">' +
+          '<option value=""' + (!S.cfg.schedule[k] ? ' selected' : '') + '>休息</option>' + dayOpts(S.cfg.schedule[k]) + '</select></div>';
+      });
+    }
+    if ((S.cfg.posingDays || []).length) {
+      html += '<div class="spacer"></div><div class="small muted">造型日：</div><div class="chips auto" style="margin-top:4px">' +
+        [1, 2, 3, 4, 5, 6, 0].map(function (n) {
+          return '<button class="chip sm ' + ((S.cfg.posingDays || []).indexOf(n) >= 0 ? 'on' : '') + '" data-act="toggle-posing" data-n="' + n + '">周' + '一二三四五六日'[n - 1 < 0 ? 6 : n - 1] + '</button>';
+        }).join('') + '</div>';
+    }
+    html += '</div></details>';
 
     // 课表动作
     html += '<details class="block"><summary>课表与动作（' + S.cfg.exercises.length + '）</summary><div class="body">';
@@ -815,7 +866,7 @@
       '<div class="spacer"></div><button class="btn block ghost" data-act="restore-bak">恢复上一版自动备份</button>' +
       '<div class="spacer"></div><button class="btn block danger" data-act="reset">清空并回到初始数据</button></div></details>';
 
-    html += '<div class="empty tiny">v3 · 数据在本地 ' + LS.db + '</div>';
+    html += '<div class="empty tiny">v' + (S.cfg.version || 3) + ' · 数据在本地 ' + LS.db + '</div>';
     return html;
   }
 
@@ -853,44 +904,43 @@
 
   /* ================= 手册 ================= */
   function pageManual() {
-    var html = '<h1>手册</h1><div class="sub">训练原则 · 备赛专项 · 饮食 · 规则</div>';
+    var p = S.cfg.profile, t = S.cfg.targets;
+    var rot = S.cfg.rotation || {};
+    var html = '<h1>手册</h1><div class="sub">训练原则 · 安全条款 · 饮食 · 规则</div>';
     html += '<details class="block" open><summary>训练原则</summary><div class="body small muted">' +
-      '<p>· A-B-C-A-B 五分化：胸 2 次/周（15 组），背 2 次/周（19 组），侧平举 3 次/周，腿 1 次。</p>' +
-      '<p>· 单次每部位直接组 ≤8，超出是垃圾容量。</p>' +
-      '<p>· 组间：主项 2-3 分钟，孤立 1-1.5 分钟，绝不为了省时间砍休息。</p>' +
-      '<p>· 递减组只用于孤立动作末组，是时间压缩工具不是强度工具。</p>' +
-      '<p>· 主项最后一组也留 1-2 次余量（RPE≤9）；孤立末组可接近力竭。</p>' +
-      '<p>· 练前 11:00 加餐（面包+香蕉），14:00 开练，热身含肩袖激活。</p>' +
-      '<p>· 膝盖条款：哈克前 2 组徒手慢蹲激活，膝痛则分腿蹲换箭步蹲。</p>' +
-      '<p>· 保底机制：一周练不满 4 天时只练三个主项各 3 组，绝不整周零训练。</p></div></details>';
-    html += '<details class="block"><summary>健体备赛专项</summary><div class="body small muted">' +
-      '<p>· 评分核心：腰肩比。腹直肌练、腹斜肌不负重（腰粗毁比例）。</p>' +
-      '<p>· 腿不用极大，但小腿要在短裤下可见——提踵一周 2 次不缺席。</p>' +
-      '<p>· 舞台灯光吃胸上沿：上斜推永远排在平板/下斜之前。</p>' +
-      '<p>· 背以背阔为主：宽度（下拉/引体）与厚度（划船）分日。</p>' +
-      '<p>· 造型是等长训练：周三/日各 10 分钟起，四个转向 + 正展背阔。</p></div></details>';
-    html += '<details class="block"><summary>食堂饮食</summary><div class="body small muted">' +
-      '<p>· 目标：' + (S.cfg.profile.kcal || '2650-2800') + ' kcal / 蛋白 ' + (S.cfg.profile.protein || '150-160') + 'g / 脂肪 55-65g / 碳水 330-380g。</p>' +
-      '<p>· 自选餐盘：两掌蛋白质 + 一拳主食 + 不限量非淀粉蔬菜。</p>' +
-      '<p>· 烹饪优先级：清蒸 &gt; 炖煮 &gt; 白灼 &gt; 炒 &gt; 炸（油炸不碰）。</p>' +
-      '<p>· 猪肉选瘦、鸡鸭去皮、鱼虾随意；蛋每天至少 2 个。</p>' +
-      '<p>· 肉汤菜汤不拌饭（油脂和钠都在汤里）。</p>' +
-      '<p>· 食堂蛋白不够：一勺蛋白粉约 24g，练后或早餐随餐。</p>' +
-      '<p>· 应酬 ≤2 次/月，当天其余两餐照常，不补偿性节食。</p>' +
-      '<p>· 水 2-2.5L/天，训练日 +500ml；肌酸 3-5g 每天。</p></div></details>';
+      '<p>· 一周 4 练：' + (rot.free || []).map(function (id) { var d = C.dayById(S.cfg, id); return d ? d.label : id; }).join(' → ') + ' → 周六 ' +
+      ((rot.fixed || {})['6'] ? (C.dayById(S.cfg, (rot.fixed || {})['6']) || {}).label : '') + '。</p>' +
+      '<p>· 自由日按顺序轮转：练完这一课，下一次自动跳到下一课；今天不练就跳过，不会跳课。</p>' +
+      '<p>· 每个动作 2-3 组，单次 5-7 个动作，40-55 分钟收工。</p>' +
+      '<p>· 组间：复合 2-3 分钟，孤立 1-1.5 分钟，绝不为了省时间砍休息。</p>' +
+      '<p>· 每个动作最后一组留 1-2 次余量（RPE≤9）；孤立动作末组可以接近力竭。</p>' +
+      '<p>· 前 2 周每个动作只做 2 组、重量选「轻松 12 次」，目标是学动作，不是练到。</p>' +
+      '<p>· 时间不够的保底版：只做推胸、高位下拉、高脚杯深蹲各 3 组，绝不整周零训练。</p></div></details>';
+    html += '<details class="block"><summary>安全条款（按你的情况）</summary><div class="body small muted">' +
+      '<p>· <b>肩（上斜哑铃卧推有弹响、无痛）</b>：用中立握（掌心相对）、上斜 30°、下放到大臂与身体齐平；肩胛后缩下沉再推。出现疼痛 / 无力 / 夜间痛，立刻换器械推胸。</p>' +
+      '<p>· <b>膝（旧伤、现无痛）</b>：练腿前 5 分钟单车 + 第一个动作 2 组递增热身；只在自己舒服的深度做，不做跳跃类；不适就减幅度，不是硬顶。</p>' +
+      '<p>· 训练前不做长时间静态拉伸，做动态热身和空杆/轻重量递增组。</p>' +
+      '<p>· 疼痛分两种：肌肉酸胀（正常，可继续）vs 关节刺痛（立刻停，换动作）。</p></div></details>';
+    html += '<details class="block"><summary>饮食与减脂</summary><div class="body small muted">' +
+      '<p>· 目标：' + (p.kcal || '1700-1800') + ' kcal / 蛋白 ' + (t.protein || 110) + 'g / 脂肪 50-60g。</p>' +
+      '<p>· 维持热量约 1950-2050 kcal，缺口控制在 150-250 kcal：掉太快会掉力气，训练先崩。</p>' +
+      '<p>· 每餐先吃蛋白质：一手掌肉 / 蛋 / 鱼 / 豆制品；主食按拳头算，蔬菜不限。</p>' +
+      '<p>· 蛋白不够：一勺蛋白粉约 24g，早餐或练后随餐补，不要用零食顶。</p>' +
+      '<p>· 有氧：2 次 25 分钟快走 / 椭圆，放非训练日或练完做；步数目标 ' + (t.steps || 8000) + ' 步。</p>' +
+      '<p>· 每周一量腰围 + 臀围，两周拍一次照。腰臀比比体重更能反映「紧致」。</p></div></details>';
     html += '<details class="block"><summary>进阶规则（本应用实现）</summary><div class="body small muted">' +
-      '<p>· 最后一组摸到上限（RPE≤9）→ 下次 +步进，次数回落 lo 重爬。</p>' +
-      '<p>· 完成未到 hi → 重量不变，继续爬次数。</p>' +
-      '<p>· 没完成-太重 → 自动回退一档（×回退倍数）。</p>' +
-      '<p>· 自重动作摸顶 → 自动转为负重（+步进 kg）；负重太重 → 退回自重。</p>' +
-      '<p>· 联动组（如周一/周四侧平举）共享基线，一边加重另一边同步。</p>' +
-      '<p>· 减载：不自动排，疲劳/停滞时手动插入；减载周重量 ×' + S.cfg.rules.deloadFactor + '、组数减半、基线冻结。</p>' +
+      '<p>· 最后一组摸到上限（RPE≤9）→ 下次 +步进，次数回落下限重爬。</p>' +
+      '<p>· 完成但没到上限 → 重量不变，继续爬次数。</p>' +
+      '<p>· 没完成 / 太重 → 自动回退一档（×回退倍数）。</p>' +
+      '<p>· 自重动作摸顶 → 自动转负重（+步进 kg）；负重太重 → 退回自重。</p>' +
+      '<p>· 联动组（上A/上B 的侧平举、下A/下B 的臀推与腿弯举）共享基线，一边加重另一边同步。</p>' +
+      '<p>· 减载：不自动排，疲劳/停滞时手动插入；减载周重量 ×' + S.cfg.rules.deloadFactor + '、组数减半、基线冻结。建议每 6-8 周一次。</p>' +
       '<p>· 停滞：连续 ' + S.cfg.rules.stallSessions + ' 次未摸顶 → 建议减载 / 换动作 / 放宽区间。</p></div></details>';
     html += '<details class="block"><summary>动作要点速查</summary><div class="body small">' +
       S.cfg.exercises.filter(function (e) { return e.note; }).map(function (e) {
         return '<p class="muted" style="margin:6px 0"><b style="color:var(--text)">' + esc(nameOf(e)) + '</b> — ' + esc(e.note) + '</p>';
       }).join('') + '</div></details>';
-    html += '<div class="empty tiny">规则来源：训练打卡手册 v17 + 训练状态引擎 v7</div>';
+    html += '<div class="empty tiny">档案：' + (p.sex === 'f' ? '女' : '男') + ' · ' + (p.age || '—') + ' 岁 · ' + (p.height || '—') + 'cm · 起始 ' + (p.startWeight || '—') + 'kg · ' + (p.experience || '') + '</div>';
     return html;
   }
 
@@ -908,7 +958,7 @@
       b.classList.toggle('on', b.getAttribute('data-tab') === S.tab);
     });
     var d = C.today();
-    el('topDate').textContent = d + ' 周' + C.weekdayCN(d) + ' · ' + (S.cfg.profile.name || '我的备赛');
+    el('topDate').textContent = d + ' 周' + C.weekdayCN(d) + ' · ' + (S.cfg.profile.name || '训练记录');
     if (S.tab === 'checkin') trCount();
   }
 
@@ -982,7 +1032,7 @@
       if (rec) {
         if (k === 'training') {
           ensureDraft();
-          (rec.data.items || []).forEach(function (it) { if (S.draft.training.items[it.id]) Object.assign(S.draft.training.items[it.id], it); });
+          (rec.data.items || []).forEach(function (it) { S.draft.training.items[it.id] = Object.assign(S.draft.training.items[it.id] || {}, it); });
           S.draft.training.feel = rec.data.feel || null;
         } else {
           Object.assign(ensureDraft()[k], rec.data);
@@ -1159,8 +1209,14 @@
     if (t.getAttribute('data-list')) v = String(v).split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
     else if (t.type === 'number') v = num(v);
     setPath(path, v);
+    if (/^rotation\./.test(path)) {
+      var r = S.cfg.rotation || {};
+      if (r.free) r.free = r.free.filter(function (x) { return !!x; });
+      if (r.fixed) Object.keys(r.fixed).forEach(function (k) { if (!r.fixed[k]) delete r.fixed[k]; });
+      if (r.weekly != null && (r.weekly < 1 || r.weekly > 7)) r.weekly = 4;
+    }
     save();
-    if (/schedule\./.test(path) || /posingDays/.test(path)) render();
+    if (/rotation|schedule\.|posingDays/.test(path)) render();
   }
 
   /* ================= 计时器 ================= */
@@ -1208,6 +1264,12 @@
   if (S.repairNotice) {
     save();
     setTimeout(function () { toast('已修复 ' + S.repairNotice + ' 个动作被减载写坏的基线', 4200); }, 1100);
+  }
+  if (S.resetNotice) {
+    save();
+    setTimeout(function () { toast('训练计划已更新为新档案，历史记录已清空', 4200); }, 1100);
+    // 换了计划就把云端备份也换成新档案，避免另一台设备拉回旧数据
+    if (S.sync.token && S.sync.gist) setTimeout(function () { syncPush(true); }, 2600);
   }
   window.__coach = { S: S, C: C, render: render, save: save, go: go };
   if (location.search.indexOf('debug') >= 0) {
